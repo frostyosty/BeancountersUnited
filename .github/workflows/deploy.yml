@@ -1,11 +1,6 @@
-# Deploys to Fly.io (ADR 008). Staging deploys automatically after CI passes on a push to master.
-# Production then waits for a manual approval on the `production` environment.
-#
-# GitHub setup (see ADR 008):
-#   - Environments `staging` and `production`, each with a secret FLY_API_TOKEN: a deploy token
-#     for that one app (`fly tokens create deploy -a <app>`).
-#   - `production` has required reviewers, which makes the approval step.
-# App names live only in fly.staging.toml and fly.toml.
+# Builds the Linux `acctd` binary (with embedded web UI) on Ubuntu 24.04 and deploys it to
+# AWS Lightsail over SSH. Runs automatically after CI passes on master, or manually via
+# workflow_dispatch.
 
 name: Deploy
 
@@ -14,8 +9,8 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [master]
+  workflow_dispatch:
 
-# Deploys run one at a time, in order. A newer push waits rather than cancelling a deploy halfway.
 concurrency:
   group: deploy
   cancel-in-progress: false
@@ -24,41 +19,52 @@ permissions:
   contents: read
 
 jobs:
-  staging:
-    # Only after every CI job (including `make check`) passed on a push, not on a pull request.
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
-    runs-on: ubuntu-latest
-    environment:
-      name: staging
+  lightsail:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          # Deploy exactly the commit CI tested, even if master has moved on.
-          ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: superfly/flyctl-actions/setup-flyctl@1.6
-        with:
-          version: 0.4.119
-      - run: >-
-          flyctl deploy --config fly.staging.toml --remote-only --ha=false
-          --image-label ${{ github.event.workflow_run.head_sha }}
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
-  production:
-    needs: staging
-    runs-on: ubuntu-latest
-    # Required reviewers on this environment hold the job here until someone approves.
-    environment:
-      name: production
-    steps:
-      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: superfly/flyctl-actions/setup-flyctl@1.6
-        with:
-          version: 0.4.119
-      - run: >-
-          flyctl deploy --config fly.toml --remote-only --ha=false
-          --image-label ${{ github.event.workflow_run.head_sha }}
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build web app
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          SITE_URL: https://app.whitelabelaccounting.co.nz
+          SITE_GATE: "on"
+        run: pnpm --filter web build
+
+      - name: Build acctd
+        run: cargo build --release --locked -p acct-server --bin acctd --features embed-web
+
+      - name: Deploy to Lightsail
+        env:
+          LIGHTSAIL_SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+          LIGHTSAIL_HOST: ${{ secrets.LIGHTSAIL_HOST }}
+          LIGHTSAIL_USER: ${{ secrets.LIGHTSAIL_USER }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$LIGHTSAIL_SSH_KEY" > ~/.ssh/lightsail
+          chmod 600 ~/.ssh/lightsail
+          ssh-keyscan -H "$LIGHTSAIL_HOST" >> ~/.ssh/known_hosts
+
+          scp -i ~/.ssh/lightsail target/release/acctd "$LIGHTSAIL_USER@$LIGHTSAIL_HOST:/opt/beancounters/acctd.new"
+          ssh -i ~/.ssh/lightsail "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" '
+            set -euo pipefail
+            chmod 755 /opt/beancounters/acctd.new
+            mv /opt/beancounters/acctd.new /opt/beancounters/acctd
+            sudo systemctl restart beancounters
+            sleep 2
+            curl -fsS http://127.0.0.1:8080/api/health
+          '
